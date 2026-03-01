@@ -1,0 +1,6 @@
+target/
+simulator/
+.git/
+.gitignore
+README.md
+*.md

@@ -1,72 +1,128 @@
+# Orbital-Stream
 
+High-throughput, ultra-low-latency telemetry ingestion microservice for orbital assets.
+Built in Rust with zero-copy FlatBuffers deserialization and lock-free concurrency.
 
-# Product Requirements Document: Project Orbital-Stream
+---
 
-## 1. Executive Summary
+## Prerequisites
 
-**Objective:** Design and implement a high-throughput, ultra-low-latency telemetry ingestion microservice capable of processing real-time state data from remote orbital assets.
-**Context:** ConstellationOS requires a fault-tolerant backend to handle massive streams of hardware data without dropping packets or spiking latency. This project demonstrates the ability to bridge embedded hardware networks (like STM32 microcontrollers generating sensor data) with scalable, cloud-native backend infrastructure.
+| Tool | Version | Notes |
+|------|---------|-------|
+| **Rust** | 1.75+ | [Install via rustup](https://rustup.rs/) |
+| **Python** | 3.9+ | For the satellite simulator |
+| **Docker** *(optional)* | 20+ | Only needed for containerized deployment |
 
-## 2. System Architecture
+## Quick Start
 
-The system follows a Single-Producer, Single-Consumer (SPSC) asynchronous pipeline to isolate network I/O from payload processing.
+### 1. Build the ingestion service
 
-* **Data Source (The "Satellites"):** A local Python/Go script simulating high-frequency UDP packet bursts.
-* **Transport Layer:** Lossy UDP connection over `localhost` (simulating aerospace constraints).
-* **Ingestion Node (Rust):**
-* **Network Thread:** Binds to the UDP socket, captures raw byte arrays, and pushes them to a memory channel.
-* **Lock-Free Queue:** A ring buffer connecting the network thread to the processing thread without standard mutexes.
-* **Processing Thread:** Pops byte arrays, applies zero-copy deserialization, and validates the data.
+```bash
+cargo build --release
+```
 
+The optimized binary lands in `target/release/orbital-stream`.
 
+### 2. Run the ingestion service
 
-## 3. Core Requirements
+```bash
+cargo run --release
+```
 
-### Functional Requirements
+Default settings: listens on UDP port **9090**, 1M-slot channel, stats printed every 1 second.
 
-* **Ingest UDP Packets:** The system must listen on a designated port and accept inbound UDP datagrams continuously.
-* **Zero-Copy Deserialization:** The system must read sensor values (Battery Voltage, CPU Temp, Altitude, Timestamp) directly from the incoming byte buffer using FlatBuffers.
-* **Graceful Degradation:** If the processing thread falls behind the network thread, the system must drop the oldest packets rather than crashing or blocking the network listener.
+Override any default with CLI flags:
 
-### Non-Functional Requirements (Performance & Scale)
+```bash
+cargo run --release -- --port 8080 --channel-capacity 2097152 --stats-interval-ms 500
+```
 
-* **Latency:** The p99 processing latency (from socket receive to parsed data) must be **< 500 microseconds**.
-* **Throughput:** Must sustain **100,000+ packets per second** on a single CPU core.
-* **Memory Footprint:** Must operate without a Garbage Collector to ensure deterministic execution times.
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--port`, `-p` | `9090` | UDP port to listen on |
+| `--channel-capacity`, `-c` | `1048576` | Bounded channel size (packets) |
+| `--stats-interval-ms`, `-s` | `1000` | How often to print stats (ms) |
 
-## 4. Technology Stack
+### 3. Install the simulator dependencies
 
-| Component | Selection | Justification |
-| --- | --- | --- |
-| **Core Language** | Rust | Provides C++ level performance and deterministic memory management (no GC pauses) with strict thread-safety guarantees. |
-| **Concurrency** | `crossbeam-channel` | High-performance, lock-free queues for passing messages between the I/O and processing threads. |
-| **Serialization** | FlatBuffers | Allows direct memory access to structured data without a parsing/allocation step, drastically reducing CPU cycles compared to JSON or standard Protobuf. |
-| **Observability** | `cargo-flamegraph` | Essential for identifying instruction-level bottlenecks and proving the system's efficiency during the technical review. |
+```bash
+cd simulator
+pip install -r requirements.txt
+```
 
-## 5. Key Engineering Challenges & Solutions
+### 4. Run the satellite simulator
 
-### Challenge 1: Context Switching and Lock Contention
+Open a **second terminal** and fire packets at the running service:
 
-Standard multi-threading uses mutexes (locks). When thousands of packets arrive per second, threads spend more time fighting over the lock than processing data, causing latency to spike.
-**Solution:** Implement the Actor/Disruptor model using an unbounded, lock-free MPSC (Multi-Producer, Single-Consumer) or SPSC channel. The network thread simply writes to memory, and the worker thread reads from it independently.
+```bash
+python simulator/satellite_sim.py --rate 100000 --duration 10
+```
 
-### Challenge 2: Parsing Overhead
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--host` | `127.0.0.1` | Target host |
+| `--port` | `9090` | Target UDP port |
+| `--rate` | `100000` | Target packets per second |
+| `--duration` | `10` | Test duration in seconds |
+| `--burst-size` | `50` | Packets per send burst |
+| `--assets` | `8` | Number of simulated satellites |
 
-Converting a stream of bytes into a string, and then parsing that string into a JSON object, requires dynamic memory allocation—a massive performance killer in real-time systems.
-**Solution:** Use FlatBuffers. The embedded source packs the data into a strict binary layout. The Rust backend receives the exact memory block and casts a pointer over it. Reading `battery_voltage` is as fast as reading a local variable.
+### 5. Read the output
 
-## 6. Deployment & Cloud Strategy
+The ingestion service prints a stats line every interval:
 
-While this demo runs locally, the architecture must be designed for modern cloud environments.
+```
+[stats] processed=150000  dropped=0  pps=17581  mean=15050ns  p50=6400ns  p99=30300ns  p99.9=2422600ns  interval_drop=0
+```
 
-* **Containerization:** The final Rust binary will be packaged in a minimal, scratch Docker image (often under 10MB).
-* **Cloud-Native Readiness:** The stateless design ensures it can be easily deployed via Kubernetes on GCP or AWS, allowing horizontal scaling by spinning up more ingestion pods behind a UDP load balancer as the satellite constellation grows.
+- **processed** -- total packets deserialized since startup
+- **dropped** -- total packets dropped due to backpressure
+- **pps** -- packets per second in the last interval
+- **p50 / p99 / p99.9** -- processing latency percentiles (socket recv to deserialized data)
 
-## 7. Success Metrics & Interview Deliverables
+## Docker
 
-To successfully prove this architecture to the ConstellationOS team, the following artifacts will be delivered:
+Build and run the containerized service:
 
-1. **The Codebase:** Clean, documented Rust code showing the architectural separation of concerns.
-2. **The Stress Test Script:** The simulated embedded telemetry generator.
-3. **The Flamegraph:** A visual profiling chart proving that the majority of CPU time is spent on actual I/O, not waiting on locks or memory allocations.
+```bash
+docker build -t orbital-stream .
+docker run --rm -p 9090:9090/udp orbital-stream
+```
 
+Then run the simulator from the host as usual -- it sends to `127.0.0.1:9090`.
+
+## Project Layout
+
+```
+orbital-stream/
+├── Cargo.toml                   # Rust dependencies and release profile
+├── build.rs                     # Auto-regenerates FlatBuffer code if flatc is installed
+├── Dockerfile                   # Multi-stage build -> slim Debian image
+├── schemas/
+│   └── telemetry.fbs            # FlatBuffers schema (the wire format definition)
+├── src/
+│   ├── main.rs                  # Entry point: CLI, thread spawning, stats loop
+│   ├── ingestion.rs             # Network thread: UDP recv + channel push
+│   ├── processor.rs             # Processing thread: FlatBuffer deserialization
+│   ├── stats.rs                 # Lock-free latency & throughput tracking
+│   └── telemetry_generated.rs   # FlatBuffers Rust bindings
+└── simulator/
+    ├── requirements.txt         # Python dependency (flatbuffers)
+    └── satellite_sim.py         # Satellite telemetry stress-test generator
+```
+
+## Profiling with Flamegraphs
+
+Install `cargo-flamegraph` and generate a flamegraph while the simulator is running:
+
+```bash
+cargo install flamegraph
+cargo flamegraph -- --port 9090
+# In another terminal: python simulator/satellite_sim.py --rate 100000 --duration 10
+```
+
+The resulting `flamegraph.svg` shows where CPU time is spent, proving most cycles go to actual I/O rather than locks or allocations.
+
+## See Also
+
+- [TECHNICAL.md](TECHNICAL.md) -- Architecture deep-dive for technical reviewers

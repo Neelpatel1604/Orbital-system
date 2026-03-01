@@ -1,0 +1,11 @@
+namespace orbital_stream.telemetry;
+
+table TelemetryPacket {
+  battery_voltage: float;
+  cpu_temp: float;
+  altitude: float;
+  timestamp: uint64;
+  asset_id: uint32;
+}
+
+root_type TelemetryPacket;

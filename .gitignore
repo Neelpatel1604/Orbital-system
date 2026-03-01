@@ -1,0 +1,6 @@
+cargo.lock
+target/
+.env
+.DS_Store
+.idea/
+.vscode/

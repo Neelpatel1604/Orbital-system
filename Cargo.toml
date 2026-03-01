@@ -1,0 +1,15 @@
+[package]
+name = "orbital-stream"
+version = "0.1.0"
+edition = "2021"
+description = "High-throughput, ultra-low-latency telemetry ingestion microservice for orbital assets"
+
+[dependencies]
+flatbuffers = "24.12.23"
+crossbeam-channel = "0.5"
+clap = { version = "4", features = ["derive"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
