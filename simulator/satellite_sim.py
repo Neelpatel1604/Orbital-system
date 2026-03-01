@@ -2,9 +2,9 @@
 """
 Simulated satellite telemetry generator.
 
-Constructs FlatBuffer-encoded TelemetryPacket payloads and sends them as
-UDP datagrams at a configurable rate.  Designed to stress-test the
-orbital-stream Rust ingestion service.
+Pre-computes a pool of FlatBuffer-encoded packets, then blasts the raw bytes
+over UDP in a tight sendto loop.  This removes the FlatBuffer builder from the
+hot path and lets Python saturate the socket at 100k+ pps.
 
 Usage:
     python satellite_sim.py --host 127.0.0.1 --port 9090 --rate 100000 --duration 10
@@ -13,8 +13,9 @@ Usage:
 import argparse
 import random
 import socket
-import struct
 import time
+
+import flatbuffers
 
 
 # ---------------------------------------------------------------------------
@@ -28,10 +29,10 @@ import time
 #       timestamp:       uint64;  // VT slot 3 -> voffset 10
 #       asset_id:        uint32;  // VT slot 4 -> voffset 12
 #   }
-#
-# We build the binary manually so the simulator has zero dependency on the
-# flatc compiler.  The layout is fully compatible with the Rust reader.
 # ---------------------------------------------------------------------------
+
+POOL_SIZE = 1024
+
 
 def build_telemetry_packet(
     battery_voltage: float,
@@ -41,30 +42,36 @@ def build_telemetry_packet(
     asset_id: int,
 ) -> bytes:
     """Build a FlatBuffer binary for one TelemetryPacket."""
-    import flatbuffers
-
     builder = flatbuffers.Builder(128)
 
-    # Fields must be added in reverse vtable order (highest VT first) for
-    # correct inline-value layout, though the builder handles slot placement.
-    # Start the table with 5 fields.
     builder.StartObject(5)
-
-    # Slot 0: battery_voltage (float, voffset 4)
     builder.PrependFloat32Slot(0, battery_voltage, 0.0)
-    # Slot 1: cpu_temp (float, voffset 6)
     builder.PrependFloat32Slot(1, cpu_temp, 0.0)
-    # Slot 2: altitude (float, voffset 8)
     builder.PrependFloat32Slot(2, altitude, 0.0)
-    # Slot 3: timestamp (uint64, voffset 10)
     builder.PrependUint64Slot(3, timestamp, 0)
-    # Slot 4: asset_id (uint32, voffset 12)
     builder.PrependUint32Slot(4, asset_id, 0)
 
     packet = builder.EndObject()
     builder.Finish(packet)
 
     return bytes(builder.Output())
+
+
+def build_packet_pool(num_assets: int) -> list[bytes]:
+    """Pre-compute a pool of realistic telemetry packets so the hot loop
+    only has to call sendto() on pre-built byte buffers."""
+    print(f"[sim] pre-computing {POOL_SIZE} packets ...")
+    pool = []
+    for _ in range(POOL_SIZE):
+        pkt = build_telemetry_packet(
+            battery_voltage=round(random.uniform(3.0, 4.2), 2),
+            cpu_temp=round(random.uniform(20.0, 80.0), 1),
+            altitude=round(random.uniform(200.0, 600.0), 1),
+            timestamp=int(time.time_ns()),
+            asset_id=random.randint(1, num_assets),
+        )
+        pool.append(pkt)
+    return pool
 
 
 def main():
@@ -85,7 +92,7 @@ def main():
     parser.add_argument(
         "--burst-size",
         type=int,
-        default=50,
+        default=200,
         help="Packets sent per burst before yielding",
     )
     parser.add_argument(
@@ -96,49 +103,56 @@ def main():
     )
     args = parser.parse_args()
 
+    # --- Pre-compute phase (all FlatBuffer work happens here) ---
+    pool = build_packet_pool(args.assets)
+    pool_len = len(pool)
+
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    # Bump the kernel send buffer so we don't drop packets on the sender side.
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 * 1024 * 1024)
+    except OSError:
+        pass
     dest = (args.host, args.port)
+    sendto = sock.sendto  # local ref avoids attribute lookup per call
 
     total_packets = args.rate * args.duration
     burst = args.burst_size
     delay_per_burst = burst / args.rate if args.rate > 0 else 0
 
     print(f"[sim] target={args.host}:{args.port}  rate={args.rate} pps  "
-          f"duration={args.duration}s  total={total_packets}")
+          f"duration={args.duration}s  total={total_packets}  "
+          f"burst={burst}  pool={pool_len}")
 
+    # --- Hot loop: only sendto() calls, no FlatBuffer construction ---
     sent = 0
+    errors = 0
+    idx = 0
     t_start = time.perf_counter()
     next_burst_time = t_start
 
     while sent < total_packets:
         now = time.perf_counter()
         if now < next_burst_time:
-            # Busy-wait for sub-millisecond precision (sleep is too coarse at
-            # 100k+ pps).
             continue
 
         for _ in range(burst):
             if sent >= total_packets:
                 break
-            asset_id = random.randint(1, args.assets)
-            pkt = build_telemetry_packet(
-                battery_voltage=round(random.uniform(3.0, 4.2), 2),
-                cpu_temp=round(random.uniform(20.0, 80.0), 1),
-                altitude=round(random.uniform(200.0, 600.0), 1),
-                timestamp=int(time.time_ns()),
-                asset_id=asset_id,
-            )
             try:
-                sock.sendto(pkt, dest)
+                sendto(pool[idx], dest)
                 sent += 1
-            except OSError as e:
-                print(f"[sim] send error: {e}")
+            except OSError:
+                errors += 1
+            idx += 1
+            if idx >= pool_len:
+                idx = 0
 
         next_burst_time += delay_per_burst
 
     elapsed = time.perf_counter() - t_start
     actual_rate = sent / elapsed if elapsed > 0 else 0
-    print(f"[sim] done. sent={sent}  elapsed={elapsed:.2f}s  "
+    print(f"[sim] done. sent={sent}  errors={errors}  elapsed={elapsed:.2f}s  "
           f"actual_rate={actual_rate:.0f} pps")
 
     sock.close()
